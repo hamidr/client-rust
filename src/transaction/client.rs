@@ -1,5 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::ops::Range;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use log::debug;
@@ -9,12 +11,15 @@ use crate::backoff::{DEFAULT_REGION_BACKOFF, DEFAULT_STORE_BACKOFF};
 use crate::config::Config;
 use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
+use crate::proto::metapb;
 use crate::proto::pdpb::Timestamp;
+use crate::raw::lowering::new_raw_coprocessor_request;
 use crate::request::plan::CleanupLocksResult;
 use crate::request::EncodeKeyspace;
 use crate::request::KeyMode;
 use crate::request::Keyspace;
 use crate::request::Plan;
+use crate::request::TruncateKeyspace;
 use crate::timestamp::TimestampExt;
 use crate::transaction::lock::ResolveLocksOptions;
 use crate::transaction::lowering::new_scan_lock_request;
@@ -26,6 +31,7 @@ use crate::transaction::Transaction;
 use crate::transaction::TransactionOptions;
 use crate::Backoff;
 use crate::BoundRange;
+use crate::Key;
 use crate::Result;
 
 /// Protobuf-generated lock information returned by TiKV.
@@ -381,7 +387,100 @@ impl Client {
         plan.execute().await
     }
 
+    /// Locate the TiKV region covering `key` via PD's region cache.
+    ///
+    /// Returns `(leader_store_id, region_start_key, region_end_key)` with
+    /// keyspace prefix stripped. An empty `region_end_key` means unbounded.
+    pub async fn locate_region(&self, key: impl Into<Key>) -> Result<(u64, Key, Key)> {
+        let encoded = key.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+        let region = self.pd.region_for_key(&encoded).await?;
+        let store_id = region.get_store_id()?;
+        let start = region.start_key().truncate_keyspace(self.keyspace);
+        let end = region.end_key().truncate_keyspace(self.keyspace);
+        Ok((store_id, start, end))
+    }
+
+    /// Dispatch a `coprocessor_v2` `RawCoprocessorRequest` over transactional
+    /// key ranges using this client's PD region cache and `RegionError` retry.
+    pub async fn coprocessor(
+        &self,
+        copr_name: impl Into<String>,
+        copr_version_req: impl Into<String>,
+        ranges: impl IntoIterator<Item = impl Into<BoundRange>>,
+        request_builder: impl Fn(metapb::Region, Vec<Range<Key>>) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Result<Vec<(Vec<Range<Key>>, Vec<u8>)>> {
+        let copr_version_req = copr_version_req.into();
+        semver::VersionReq::from_str(&copr_version_req)?;
+        let ranges = ranges
+            .into_iter()
+            .map(|range| range.into().encode_keyspace(self.keyspace, KeyMode::Txn));
+        let keyspace = self.keyspace;
+        let request_builder = move |region, ranges: Vec<Range<Key>>| {
+            request_builder(
+                region,
+                ranges
+                    .into_iter()
+                    .map(|range| range.truncate_keyspace(keyspace))
+                    .collect(),
+            )
+        };
+        let req = new_raw_coprocessor_request(
+            copr_name.into(),
+            copr_version_req,
+            ranges,
+            request_builder,
+        );
+        let plan = crate::request::PlanBuilder::new(self.pd.clone(), self.keyspace, req)
+            .preserve_shard()
+            .retry_multi_region(DEFAULT_REGION_BACKOFF)
+            .post_process_default()
+            .plan();
+        Ok(plan
+            .execute()
+            .await?
+            .into_iter()
+            .map(|(ranges, data)| (ranges.truncate_keyspace(keyspace), data))
+            .collect())
+    }
+
+    /// Resolve a single protobuf-encoded `kvrpcpb::LockInfo` returned by a
+    /// `coprocessor_v2` plugin envelope.
+    pub async fn resolve_encoded_lock(
+        &self,
+        lock_info_bytes: &[u8],
+        timestamp: Timestamp,
+        backoff: Backoff,
+    ) -> Result<Vec<ProtoLockInfo>> {
+        use prost::Message;
+        let lock = ProtoLockInfo::decode(lock_info_bytes).map_err(|e| {
+            crate::Error::StringError(format!("invalid protobuf LockInfo payload: {e}"))
+        })?;
+        self.resolve_locks(vec![lock], timestamp, backoff).await
+    }
+
     fn new_transaction(&self, timestamp: Timestamp, options: TransactionOptions) -> Transaction {
         Transaction::new(timestamp, self.pd.clone(), options, self.keyspace)
+    }
+}
+
+#[cfg(test)]
+mod coprocessor_tests {
+    use prost::Message;
+
+    use super::*;
+
+    #[test]
+    fn decode_proto_lock_info_roundtrip() {
+        let lock = ProtoLockInfo {
+            key: b"k1".to_vec(),
+            primary_lock: b"p1".to_vec(),
+            lock_version: 42,
+            ..Default::default()
+        };
+        let encoded = lock.encode_to_vec();
+        let decoded = ProtoLockInfo::decode(encoded.as_slice()).expect("decode");
+        assert_eq!(decoded.key, b"k1");
+        assert_eq!(decoded.primary_lock, b"p1");
+        assert_eq!(decoded.lock_version, 42);
     }
 }

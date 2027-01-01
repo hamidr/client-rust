@@ -137,3 +137,17 @@ pub fn new_raw_coprocessor_request(
         }),
     )
 }
+
+pub fn new_raw_coprocessor_keys_request(
+    copr_name: String,
+    copr_version_req: String,
+    keys: Vec<Vec<u8>>,
+    request_builder: impl Fn(metapb::Region, Vec<Key>) -> Vec<u8> + Send + Sync + 'static,
+) -> requests::RawCoprocessorKeysRequest {
+    requests::new_raw_coprocessor_keys_request(
+        copr_name,
+        copr_version_req,
+        keys,
+        Arc::new(request_builder),
+    )
+}

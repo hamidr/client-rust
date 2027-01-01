@@ -519,6 +519,153 @@ pub struct RawCoprocessorRequest {
     data_builder: RawCoprocessorRequestDataBuilder,
 }
 
+impl RawCoprocessorRequest {
+    pub fn set_context_flags(
+        &mut self,
+        not_fill_cache: bool,
+        replica_read: bool,
+        stale_read: bool,
+    ) {
+        let ctx = self
+            .inner
+            .context
+            .get_or_insert_with(kvrpcpb::Context::default);
+        ctx.not_fill_cache = not_fill_cache;
+        ctx.replica_read = replica_read;
+        ctx.stale_read = stale_read;
+    }
+}
+
+type RawCoprocessorKeysDataBuilder = Arc<dyn Fn(metapb::Region, Vec<Key>) -> Vec<u8> + Send + Sync>;
+
+pub fn new_raw_coprocessor_keys_request(
+    copr_name: String,
+    copr_version_req: String,
+    keys: Vec<Vec<u8>>,
+    data_builder: RawCoprocessorKeysDataBuilder,
+) -> RawCoprocessorKeysRequest {
+    let mut inner = kvrpcpb::RawCoprocessorRequest::default();
+    inner.copr_name = copr_name;
+    inner.copr_version_req = copr_version_req;
+    RawCoprocessorKeysRequest {
+        inner,
+        keys,
+        data_builder,
+    }
+}
+
+#[derive(Clone)]
+pub struct RawCoprocessorKeysRequest {
+    inner: kvrpcpb::RawCoprocessorRequest,
+    keys: Vec<Vec<u8>>,
+    data_builder: RawCoprocessorKeysDataBuilder,
+}
+
+impl RawCoprocessorKeysRequest {
+    pub fn set_context_flags(
+        &mut self,
+        not_fill_cache: bool,
+        replica_read: bool,
+        stale_read: bool,
+    ) {
+        let ctx = self
+            .inner
+            .context
+            .get_or_insert_with(kvrpcpb::Context::default);
+        ctx.not_fill_cache = not_fill_cache;
+        ctx.replica_read = replica_read;
+        ctx.stale_read = stale_read;
+    }
+}
+
+#[async_trait]
+impl Request for RawCoprocessorKeysRequest {
+    async fn dispatch(
+        &self,
+        client: &TikvClient<Channel>,
+        timeout: Duration,
+    ) -> Result<Box<dyn Any>> {
+        self.inner.dispatch(client, timeout).await
+    }
+
+    fn label(&self) -> &'static str {
+        self.inner.label()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self.inner.as_any()
+    }
+
+    fn set_leader(&mut self, leader: &RegionWithLeader) -> Result<()> {
+        self.inner.set_leader(leader)
+    }
+
+    fn set_api_version(&mut self, api_version: kvrpcpb::ApiVersion) {
+        self.inner.set_api_version(api_version);
+    }
+}
+
+impl KvRequest for RawCoprocessorKeysRequest {
+    type Response = kvrpcpb::RawCoprocessorResponse;
+}
+
+impl Shardable for RawCoprocessorKeysRequest {
+    type Shard = Vec<Vec<u8>>;
+
+    fn shards(
+        &self,
+        pd_client: &Arc<impl PdClient>,
+    ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
+        region_stream_for_keys(self.keys.clone().into_iter(), pd_client.clone())
+    }
+
+    fn apply_shard(&mut self, shard: Self::Shard) {
+        self.inner.ranges = shard
+            .iter()
+            .map(|k| {
+                let mut end = Vec::with_capacity(k.len() + 1);
+                end.extend_from_slice(k);
+                end.push(0);
+                kvrpcpb::KeyRange {
+                    start_key: k.clone(),
+                    end_key: end,
+                }
+            })
+            .collect();
+        self.keys = shard;
+    }
+
+    fn apply_store(&mut self, store: &RegionStore) -> Result<()> {
+        self.set_leader(&store.region_with_leader)?;
+        let keys: Vec<Key> = self.keys.iter().cloned().map(Key::from).collect();
+        self.inner.data = (self.data_builder)(store.region_with_leader.region.clone(), keys);
+        Ok(())
+    }
+}
+
+#[allow(clippy::type_complexity)]
+impl Process<Vec<Result<ResponseWithShard<kvrpcpb::RawCoprocessorResponse, Vec<Vec<u8>>>>>>
+    for DefaultProcessor
+{
+    type Out = Vec<(Vec<Key>, Vec<u8>)>;
+
+    fn process(
+        &self,
+        input: Result<
+            Vec<Result<ResponseWithShard<kvrpcpb::RawCoprocessorResponse, Vec<Vec<u8>>>>>,
+        >,
+    ) -> Result<Self::Out> {
+        input?
+            .into_iter()
+            .map(|shard_resp| {
+                shard_resp.map(|ResponseWithShard(resp, keys)| {
+                    (keys.into_iter().map(Key::from).collect(), resp.data)
+                })
+            })
+            .collect::<Result<Vec<_>>>()
+    }
+}
+
 #[async_trait]
 impl Request for RawCoprocessorRequest {
     async fn dispatch(

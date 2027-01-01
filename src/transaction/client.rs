@@ -13,6 +13,7 @@ use crate::pd::PdClient;
 use crate::pd::PdRpcClient;
 use crate::proto::metapb;
 use crate::proto::pdpb::Timestamp;
+use crate::raw::lowering::new_raw_coprocessor_keys_request;
 use crate::raw::lowering::new_raw_coprocessor_request;
 use crate::request::plan::CleanupLocksResult;
 use crate::request::EncodeKeyspace;
@@ -40,6 +41,35 @@ use crate::Result;
 /// future release even if the wire format is compatible.
 #[doc(inline)]
 pub use crate::proto::kvrpcpb::LockInfo as ProtoLockInfo;
+
+/// Per-request TiKV context flags for `coprocessor_v2` RPCs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoprocessorOptions {
+    /// Bypass TiKV RocksDB block cache fill on reads (useful for large blob
+    /// scans such as `PREFIX_TREE_BLOB` so they do not evict hot metadata).
+    pub not_fill_cache: bool,
+    /// Allow TiKV followers to serve the read.
+    pub replica_read: bool,
+    /// Allow stale reads from the nearest replica when safe-ts permits.
+    pub stale_read: bool,
+}
+
+impl CoprocessorOptions {
+    pub fn with_not_fill_cache(mut self, not_fill_cache: bool) -> Self {
+        self.not_fill_cache = not_fill_cache;
+        self
+    }
+
+    pub fn with_replica_read(mut self, replica_read: bool) -> Self {
+        self.replica_read = replica_read;
+        self
+    }
+
+    pub fn with_stale_read(mut self, stale_read: bool) -> Self {
+        self.stale_read = stale_read;
+        self
+    }
+}
 
 // FIXME: cargo-culted value
 const SCAN_LOCK_BATCH_SIZE: u32 = 1024;
@@ -409,6 +439,27 @@ impl Client {
         ranges: impl IntoIterator<Item = impl Into<BoundRange>>,
         request_builder: impl Fn(metapb::Region, Vec<Range<Key>>) -> Vec<u8> + Send + Sync + 'static,
     ) -> Result<Vec<(Vec<Range<Key>>, Vec<u8>)>> {
+        self.coprocessor_with_options(
+            copr_name,
+            copr_version_req,
+            ranges,
+            CoprocessorOptions::default(),
+            request_builder,
+        )
+        .await
+    }
+
+    /// Dispatch a `coprocessor_v2` `RawCoprocessorRequest` over transactional
+    /// key ranges with explicit [`CoprocessorOptions`] (`not_fill_cache`,
+    /// `replica_read`, `stale_read`).
+    pub async fn coprocessor_with_options(
+        &self,
+        copr_name: impl Into<String>,
+        copr_version_req: impl Into<String>,
+        ranges: impl IntoIterator<Item = impl Into<BoundRange>>,
+        options: CoprocessorOptions,
+        request_builder: impl Fn(metapb::Region, Vec<Range<Key>>) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Result<Vec<(Vec<Range<Key>>, Vec<u8>)>> {
         let copr_version_req = copr_version_req.into();
         semver::VersionReq::from_str(&copr_version_req)?;
         let ranges = ranges
@@ -424,11 +475,16 @@ impl Client {
                     .collect(),
             )
         };
-        let req = new_raw_coprocessor_request(
+        let mut req = new_raw_coprocessor_request(
             copr_name.into(),
             copr_version_req,
             ranges,
             request_builder,
+        );
+        req.set_context_flags(
+            options.not_fill_cache,
+            options.replica_read,
+            options.stale_read,
         );
         let plan = crate::request::PlanBuilder::new(self.pd.clone(), self.keyspace, req)
             .preserve_shard()
@@ -440,6 +496,87 @@ impl Client {
             .await?
             .into_iter()
             .map(|(ranges, data)| (ranges.truncate_keyspace(keyspace), data))
+            .collect())
+    }
+
+    /// Dispatch a `coprocessor_v2` `RawCoprocessorRequest` over point keys,
+    /// grouping keys by TiKV region and running per-region RPCs in parallel.
+    pub async fn coprocessor_keys(
+        &self,
+        copr_name: impl Into<String>,
+        copr_version_req: impl Into<String>,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+        request_builder: impl Fn(metapb::Region, Vec<Key>) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Result<Vec<(Vec<Key>, Vec<u8>)>> {
+        self.coprocessor_keys_with_options(
+            copr_name,
+            copr_version_req,
+            keys,
+            CoprocessorOptions::default(),
+            request_builder,
+        )
+        .await
+    }
+
+    /// Dispatch a `coprocessor_v2` `RawCoprocessorRequest` over point keys with
+    /// explicit [`CoprocessorOptions`] (`not_fill_cache`, `replica_read`,
+    /// `stale_read`).
+    pub async fn coprocessor_keys_with_options(
+        &self,
+        copr_name: impl Into<String>,
+        copr_version_req: impl Into<String>,
+        keys: impl IntoIterator<Item = impl Into<Key>>,
+        options: CoprocessorOptions,
+        request_builder: impl Fn(metapb::Region, Vec<Key>) -> Vec<u8> + Send + Sync + 'static,
+    ) -> Result<Vec<(Vec<Key>, Vec<u8>)>> {
+        let copr_version_req = copr_version_req.into();
+        semver::VersionReq::from_str(&copr_version_req)?;
+        let encoded_keys: Vec<Vec<u8>> = keys
+            .into_iter()
+            .map(|k| {
+                let encoded: Key = k.into().encode_keyspace(self.keyspace, KeyMode::Txn);
+                encoded.into()
+            })
+            .collect();
+        if encoded_keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keyspace = self.keyspace;
+        let mut req = new_raw_coprocessor_keys_request(
+            copr_name.into(),
+            copr_version_req,
+            encoded_keys,
+            move |region: metapb::Region, shard_keys: Vec<Key>| {
+                let truncated = shard_keys
+                    .into_iter()
+                    .map(|k| k.truncate_keyspace(keyspace))
+                    .collect();
+                request_builder(region, truncated)
+            },
+        );
+        req.set_context_flags(
+            options.not_fill_cache,
+            options.replica_read,
+            options.stale_read,
+        );
+        let plan = crate::request::PlanBuilder::new(self.pd.clone(), self.keyspace, req)
+            .preserve_shard()
+            .retry_multi_region(DEFAULT_REGION_BACKOFF)
+            .post_process_default()
+            .plan();
+        Ok(plan
+            .execute()
+            .await?
+            .into_iter()
+            .map(|(shard_keys, data)| {
+                (
+                    shard_keys
+                        .into_iter()
+                        .map(|k| k.truncate_keyspace(keyspace))
+                        .collect(),
+                    data,
+                )
+            })
             .collect())
     }
 
@@ -482,5 +619,73 @@ mod coprocessor_tests {
         assert_eq!(decoded.key, b"k1");
         assert_eq!(decoded.primary_lock, b"p1");
         assert_eq!(decoded.lock_version, 42);
+    }
+
+    #[test]
+    fn coprocessor_options_builders_set_context_flags() {
+        let opts = CoprocessorOptions::default()
+            .with_not_fill_cache(true)
+            .with_replica_read(true)
+            .with_stale_read(true);
+        assert!(opts.not_fill_cache);
+        assert!(opts.replica_read);
+        assert!(opts.stale_read);
+    }
+
+    #[tokio::test]
+    async fn coprocessor_keys_groups_keys_by_region_and_propagates_options() {
+        use crate::mock::{MockKvClient, MockPdClient};
+        use crate::proto::kvrpcpb;
+        use std::any::Any;
+        use std::sync::{Arc, Mutex};
+
+        let observed: Arc<Mutex<Vec<(Vec<Vec<u8>>, bool, bool, bool)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let observed_cb = observed.clone();
+        let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
+            move |req: &dyn Any| {
+                let req = req
+                    .downcast_ref::<kvrpcpb::RawCoprocessorRequest>()
+                    .expect("RawCoprocessorRequest");
+                let ctx = req.context.as_ref().expect("context");
+                let keys: Vec<Vec<u8>> = req.ranges.iter().map(|r| r.start_key.clone()).collect();
+                observed_cb.lock().unwrap().push((
+                    keys,
+                    ctx.not_fill_cache,
+                    ctx.replica_read,
+                    ctx.stale_read,
+                ));
+                let mut resp = kvrpcpb::RawCoprocessorResponse::default();
+                resp.data = req.data.clone();
+                Ok(Box::new(resp) as Box<dyn Any>)
+            },
+        )));
+
+        let mut req = new_raw_coprocessor_keys_request(
+            "knot-coproc".to_string(),
+            ">=0.3.0".to_string(),
+            vec![vec![1u8], vec![5u8], vec![20u8]],
+            |_region, keys| vec![keys.len() as u8],
+        );
+        let opts = CoprocessorOptions::default()
+            .with_not_fill_cache(true)
+            .with_replica_read(true);
+        req.set_context_flags(opts.not_fill_cache, opts.replica_read, opts.stale_read);
+        let plan = crate::request::PlanBuilder::new(pd, Keyspace::Disable, req)
+            .preserve_shard()
+            .retry_multi_region(DEFAULT_REGION_BACKOFF)
+            .post_process_default()
+            .plan();
+        let res = plan.execute().await.expect("execute");
+
+        assert_eq!(res.len(), 2, "expected 2 region shards");
+        let calls = observed.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (keys, not_fill_cache, replica_read, stale_read) in calls.iter() {
+            assert!(!keys.is_empty());
+            assert!(*not_fill_cache);
+            assert!(*replica_read);
+            assert!(!*stale_read);
+        }
     }
 }
